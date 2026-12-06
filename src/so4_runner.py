@@ -119,6 +119,10 @@ class SharedXdnaRuntime:
         lib.so4_engine_create.restype = ctypes.c_void_p
         if hasattr(lib, "so4_engine_set_runtime_cfg"):
             lib.so4_engine_set_runtime_cfg.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_float]
+        if hasattr(lib, "so4_engine_set_model_cfg"):
+            lib.so4_engine_set_model_cfg.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int
+            ]
         if hasattr(lib, "so4_engine_update_lut"):
             lib.so4_engine_update_lut.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         lib.so4_engine_set_globals.argtypes = [
@@ -236,6 +240,11 @@ class ModelWeightAssets:
         self.eps = float(self.cfg.get("norm_eps", self.cfg.get("rms_norm_eps", 1e-5)))
         self.vocab_pad = self.matrices["lm_head"]["shape"][0] if "lm_head" in self.matrices else ((self.vocab_size + 511) // 512) * 512
         self.layer_types = self.cfg.get("layer_types", ["full_attention"] * self.n_layers)
+        self.mlp_act = str(self.manifest.get("mlp_act", self.cfg.get("hidden_act", "silu")))
+        self.rope_style = str(self.manifest.get("rope_style", "proportional"))
+        rr = self.manifest.get("rope_rot") or {}
+        self.rope_rot_sliding = int(rr.get("sliding_attention", self.head_dim))
+        self.rope_rot_full = int(rr.get("full_attention", self.head_dim))
 
         self.lut = np.ascontiguousarray(np.fromfile(os.path.join(model_dir, "lut_vldb4x32.bin"), dtype=np.uint8))
         assert self.lut.nbytes == 16384
@@ -261,6 +270,17 @@ class ModelWeightAssets:
             r = rp
         else:
             r = {"rope_theta": self.cfg.get("rope_theta", 1000000.0), "partial_rotary_factor": 1.0}
+        if self.rope_style == "slice":
+            rope_dim = int(r.get("partial_rotary_factor", 1.0) * self.head_dim)
+            rope_dim -= rope_dim % 2
+            inv = 1.0 / (float(r["rope_theta"]) ** (np.arange(0, rope_dim, 2, dtype=np.float32) / rope_dim))
+            freqs = np.outer(np.arange(max_seq, dtype=np.float32), inv)
+            emb = np.concatenate([freqs, freqs], axis=-1)
+            cos = np.ones((max_seq, self.head_dim), dtype=np.float32)
+            sin = np.zeros((max_seq, self.head_dim), dtype=np.float32)
+            cos[:, :rope_dim] = np.cos(emb)
+            sin[:, :rope_dim] = np.sin(emb)
+            return np.ascontiguousarray(cos), np.ascontiguousarray(sin)
         half = self.head_dim // 2
         n_rot = int(r.get("partial_rotary_factor", 1.0) * self.head_dim) // 2
         inv = np.zeros(half, dtype=np.float32)
@@ -308,6 +328,12 @@ class So4NpuModel:
             self.use_sandwich, self.eps, max_seq
         )
         assert self.eng
+        if hasattr(self.lib, "so4_engine_set_model_cfg"):
+            self.lib.so4_engine_set_model_cfg(
+                self.eng,
+                1 if self.mlp_act == "gelu" else 0,
+                1 if self.rope_style == "slice" else 0,
+                self.rope_rot_sliding, self.rope_rot_full)
         self._bind_all_weights()
         n_i8 = sum(1 for k, v in self.execs.items() if k[0] == "i8_pf512" and v)
         n_128 = sum(1 for k, v in self.execs.items() if k[0] == "i8_pf512_128" and v)
@@ -333,6 +359,10 @@ class So4NpuModel:
         self.eps = assets.eps
         self.vocab_pad = assets.vocab_pad
         self.layer_types = assets.layer_types
+        self.mlp_act = assets.mlp_act
+        self.rope_style = assets.rope_style
+        self.rope_rot_sliding = assets.rope_rot_sliding
+        self.rope_rot_full = assets.rope_rot_full
         self.emb_mm = assets.emb_mm
         if tokenizer is not None:
             self.tok = tokenizer
@@ -434,6 +464,12 @@ class So4NpuModel:
         self._apply_assets(assets, tokenizer=tokenizer)
         if hasattr(self.lib, "so4_engine_set_runtime_cfg"):
             self.lib.so4_engine_set_runtime_cfg(self.eng, self.sliding_window, self.use_sandwich, self.eps)
+        if hasattr(self.lib, "so4_engine_set_model_cfg"):
+            self.lib.so4_engine_set_model_cfg(
+                self.eng,
+                1 if self.mlp_act == "gelu" else 0,
+                1 if self.rope_style == "slice" else 0,
+                self.rope_rot_sliding, self.rope_rot_full)
         if hasattr(self.lib, "so4_engine_update_lut"):
             self.lib.so4_engine_update_lut(self.eng, assets.lut.ctypes.data)
         self._bind_all_weights()

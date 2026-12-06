@@ -138,6 +138,7 @@ typedef struct {
   int n_layers, H, I, n_heads, n_kv, head_dim, vocab_size, vocab_pad;
   int conv_k, sliding_window, use_sandwich, max_seq, pos;
   int dec_dirty_k1, dec_dirty_k2, w2_stream_passes, w2_pf512_passes, w2_i8_128_passes;
+  int mlp_act, rope_style, rope_rot_sliding, rope_rot_full;
   float eps;
   size_t lx_dec_k1_row_bytes, lx_dec_k2_row_bytes;
   size_t lx_pf256_k1_row_bytes, lx_pf256_k2_pass_bytes, lx_pf256_k2_row_bytes;
@@ -454,6 +455,30 @@ static inline __m512 so4_fast_silu_avx512(__m512 x) {
   return _mm512_mul_ps(x, r);
 }
 
+static inline __m512 so4_fast_gelu_avx512(__m512 x) {
+  const __m512 one = _mm512_set1_ps(1.0f);
+  const __m512 absm = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
+  __m512 u = _mm512_mul_ps(x, _mm512_set1_ps(0.70710678118654752440f));
+  __m512 au = _mm512_and_ps(u, absm);
+  __m512 d = _mm512_fmadd_ps(_mm512_set1_ps(0.3275911f), au, one);
+  __m512 t = _mm512_rcp14_ps(d);
+  t = _mm512_mul_ps(t, _mm512_fnmadd_ps(d, t, _mm512_set1_ps(2.0f)));
+  __m512 p = _mm512_fmadd_ps(_mm512_set1_ps(1.061405429f), t, _mm512_set1_ps(-1.453152027f));
+  p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(1.421413741f));
+  p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(-0.284496736f));
+  p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(0.254829592f));
+  p = _mm512_mul_ps(p, t);
+  __m512 ex = so4_fast_exp_avx512(_mm512_mul_ps(au, _mm512_sub_ps(_mm512_setzero_ps(), au)));
+  __m512 erf_abs = _mm512_sub_ps(one, _mm512_mul_ps(p, ex));
+  __mmask16 neg = _mm512_cmp_ps_mask(u, _mm512_setzero_ps(), _CMP_LT_OQ);
+  __m512 erf = _mm512_mask_sub_ps(erf_abs, neg, _mm512_setzero_ps(), erf_abs);
+  return _mm512_mul_ps(_mm512_mul_ps(x, _mm512_set1_ps(0.5f)), _mm512_add_ps(one, erf));
+}
+
+static inline __m512 so4_mlp_act_avx512(__m512 x, int mlp_act) {
+  return mlp_act ? so4_fast_gelu_avx512(x) : so4_fast_silu_avx512(x);
+}
+
 // Ultra-fast 14-bit AVX-512 SiLU for int8-quantized FFN (degree-3 minimax exp2 + rcp14 -> < 1.5e-4 err vs 7.8e-3 int8 step!)
 static inline __m512 so4_fast_silu_i8_avx512(__m512 x) {
   __m512 xc = _mm512_min_ps(_mm512_max_ps(_mm512_sub_ps(_mm512_setzero_ps(), x), _mm512_set1_ps(-80.0f)), _mm512_set1_ps(80.0f));
@@ -481,6 +506,11 @@ static inline void so4_rmsnorm_row(const float* x, const float* w, float* out, i
     __m512 vw = _mm512_loadu_ps(w + i);
     _mm512_storeu_ps(out + i, _mm512_mul_ps(_mm512_mul_ps(vx, vinv), vw));
   }
+}
+
+static inline void so4_rmsnorm_row_opt(const float* x, const float* w, float* out, int D, float eps) {
+  if (w) so4_rmsnorm_row(x, w, out, D, eps);
+  else memcpy(out, x, (size_t)D * sizeof(float));
 }
 
 // ---------- Zen 5 AVX-512 SO4-3.00 -> INT8 Slab Dequantizer (Zero-Spin 6-Thread pthread Pool + Non-Temporal Stores!) ----------
@@ -846,6 +876,16 @@ void so4_engine_set_runtime_cfg(void* handle, int sliding_window, int use_sandwi
   e->sliding_window = sliding_window;
   e->use_sandwich = use_sandwich;
   e->eps = eps;
+}
+
+void so4_engine_set_model_cfg(void* handle, int mlp_act, int rope_style,
+                              int rope_rot_sliding, int rope_rot_full) {
+  so4_engine_t* e = (so4_engine_t*)handle;
+  if (!e) return;
+  e->mlp_act = mlp_act;
+  e->rope_style = rope_style;
+  e->rope_rot_sliding = rope_rot_sliding;
+  e->rope_rot_full = rope_rot_full;
 }
 
 void so4_engine_update_lut(void* handle, const uint8_t* lut_16k) {
@@ -3094,7 +3134,7 @@ static void so4_pf_w13_to_w2_megafused(so4_engine_t* e, const so4_lin_t* w13, co
             for (int i = 0; i < 8; ++i) {
               __m512 a1 = _mm512_mul_ps(v1[i], _mm512_loadu_ps(sv1 + i * 16));
               __m512 a3 = _mm512_mul_ps(v3[i], _mm512_loadu_ps(sv3 + i * 16));
-              act[i] = _mm512_mul_ps(_mm512_mul_ps(so4_fast_silu_avx512(a1), a3), _mm512_loadu_ps(su2 + i * 16));
+              act[i] = _mm512_mul_ps(_mm512_mul_ps(so4_mlp_act_avx512(a1, e->mlp_act), a3), _mm512_loadu_ps(su2 + i * 16));
             }
             so4_fwht128_regs(act);
             for (int i = 0; i < 8; ++i) {
@@ -3416,6 +3456,10 @@ static void so4_run_gqa_ex(so4_engine_t* e, int l, const float* qkv, const float
   int qd = nH * Dh, kvd = nKV * Dh, tot_qkv = qd + 2 * kvd;
   int rep = nH / nKV;
   int half = Dh / 2;
+  int rope_rot = (e->rope_style == 1) ? ((L->layer_type == 1) ? e->rope_rot_sliding : e->rope_rot_full) : Dh;
+  if (rope_rot <= 0 || rope_rot > Dh) rope_rot = Dh;
+  int rhalf = (rope_rot / 2) & ~15;
+  if (rhalf <= 0) rhalf = half;
   const float* cos_tbl = (L->layer_type == 1) ? e->rope_cos_sliding : e->rope_cos_full;
   const float* sin_tbl = (L->layer_type == 1) ? e->rope_sin_sliding : e->rope_sin_full;
   float* kc = e->k_cache[l]; // [nKV, max_seq, Dh] fallback when Dh != 128
@@ -3445,7 +3489,7 @@ static void so4_run_gqa_ex(so4_engine_t* e, int l, const float* qkv, const float
       __m512 s4=_mm512_loadu_ps(sp+64), s5=_mm512_loadu_ps(sp+80), s6=_mm512_loadu_ps(sp+96), s7=_mm512_loadu_ps(sp+112);
       SO4_ALIGNED(64) float rot[128] ;
       for (int h = 0; h < nH; ++h) {
-        so4_rmsnorm_row(row + h * 128, L->q_norm, tmp, 128, e->eps);
+        so4_rmsnorm_row_opt(row + h * 128, L->q_norm, tmp, 128, e->eps);
         __m512 x0=_mm512_load_ps(tmp+ 0), x1=_mm512_load_ps(tmp+16), x2=_mm512_load_ps(tmp+32), x3=_mm512_load_ps(tmp+48);
         __m512 x4=_mm512_load_ps(tmp+64), x5=_mm512_load_ps(tmp+80), x6=_mm512_load_ps(tmp+96), x7=_mm512_load_ps(tmp+112);
         _mm512_store_ps(rot+  0, _mm512_fnmadd_ps(x4,s0,_mm512_mul_ps(x0,c0)));
@@ -3464,7 +3508,7 @@ static void so4_run_gqa_ex(so4_engine_t* e, int l, const float* qkv, const float
       int blk = p >> 4, j = p & 15;
       int pb = e->active_bt[blk];
       for (int h = 0; h < nKV; ++h) {
-        so4_rmsnorm_row(row + qd + h * 128, L->k_norm, tmp, 128, e->eps);
+        so4_rmsnorm_row_opt(row + qd + h * 128, L->k_norm, tmp, 128, e->eps);
         __m512 x0=_mm512_load_ps(tmp+ 0), x1=_mm512_load_ps(tmp+16), x2=_mm512_load_ps(tmp+32), x3=_mm512_load_ps(tmp+48);
         __m512 x4=_mm512_load_ps(tmp+64), x5=_mm512_load_ps(tmp+80), x6=_mm512_load_ps(tmp+96), x7=_mm512_load_ps(tmp+112);
         _mm512_store_ps(rot+  0, _mm512_fnmadd_ps(x4,s0,_mm512_mul_ps(x0,c0)));
@@ -3483,7 +3527,7 @@ static void so4_run_gqa_ex(so4_engine_t* e, int l, const float* qkv, const float
       __m512 s0=_mm512_loadu_ps(sp+ 0), s1=_mm512_loadu_ps(sp+16), s2=_mm512_loadu_ps(sp+32), s3=_mm512_loadu_ps(sp+48);
       __m512 s4=_mm512_loadu_ps(sp+64), s5=_mm512_loadu_ps(sp+80), s6=_mm512_loadu_ps(sp+96), s7=_mm512_loadu_ps(sp+112);
       for (int h = 0; h < nH; ++h) {
-        so4_rmsnorm_row(row + h * 128, L->q_norm, tmp, 128, e->eps);
+        so4_rmsnorm_row_opt(row + h * 128, L->q_norm, tmp, 128, e->eps);
         __m512 x0=_mm512_load_ps(tmp+ 0), x1=_mm512_load_ps(tmp+16), x2=_mm512_load_ps(tmp+32), x3=_mm512_load_ps(tmp+48);
         __m512 x4=_mm512_load_ps(tmp+64), x5=_mm512_load_ps(tmp+80), x6=_mm512_load_ps(tmp+96), x7=_mm512_load_ps(tmp+112);
         __m512 r0=_mm512_fnmadd_ps(x4,s0,_mm512_mul_ps(x0,c0)), r1=_mm512_fnmadd_ps(x5,s1,_mm512_mul_ps(x1,c1));
@@ -3498,7 +3542,7 @@ static void so4_run_gqa_ex(so4_engine_t* e, int l, const float* qkv, const float
       }
       int blk = p >> 4, j = p & 15, kpair = j >> 1, khalf = j & 1;
       for (int h = 0; h < nKV; ++h) {
-        so4_rmsnorm_row(row + qd + h * 128, L->k_norm, tmp, 128, e->eps);
+        so4_rmsnorm_row_opt(row + qd + h * 128, L->k_norm, tmp, 128, e->eps);
         __m512 x0=_mm512_load_ps(tmp+ 0), x1=_mm512_load_ps(tmp+16), x2=_mm512_load_ps(tmp+32), x3=_mm512_load_ps(tmp+48);
         __m512 x4=_mm512_load_ps(tmp+64), x5=_mm512_load_ps(tmp+80), x6=_mm512_load_ps(tmp+96), x7=_mm512_load_ps(tmp+112);
         __m512 r0=_mm512_fnmadd_ps(x4,s0,_mm512_mul_ps(x0,c0)), r1=_mm512_fnmadd_ps(x5,s1,_mm512_mul_ps(x1,c1));
@@ -3524,26 +3568,28 @@ static void so4_run_gqa_ex(so4_engine_t* e, int l, const float* qkv, const float
       }
     } else {
       for (int h = 0; h < nH; ++h) {
-        so4_rmsnorm_row(row + h * Dh, L->q_norm, tmp, Dh, e->eps);
+        so4_rmsnorm_row_opt(row + h * Dh, L->q_norm, tmp, Dh, e->eps);
         float* dst = e->q_rot + ((size_t)m * nH + h) * Dh;
-        for (int i = 0; i < half; i += 16) {
-          __m512 x1 = _mm512_load_ps(tmp + i), x2 = _mm512_load_ps(tmp + i + half);
+        for (int i = 0; i < rhalf; i += 16) {
+          __m512 x1 = _mm512_load_ps(tmp + i), x2 = _mm512_load_ps(tmp + i + rhalf);
           __m512 c1 = _mm512_loadu_ps(cp + i), s1 = _mm512_loadu_ps(sp + i);
-          __m512 c2 = _mm512_loadu_ps(cp + i + half), s2 = _mm512_loadu_ps(sp + i + half);
-          _mm512_storeu_ps(dst + i,        _mm512_fnmadd_ps(x2, s1, _mm512_mul_ps(x1, c1)));
-          _mm512_storeu_ps(dst + i + half, _mm512_fmadd_ps(x1, s2, _mm512_mul_ps(x2, c2)));
+          __m512 c2 = _mm512_loadu_ps(cp + i + rhalf), s2 = _mm512_loadu_ps(sp + i + rhalf);
+          _mm512_storeu_ps(dst + i,         _mm512_fnmadd_ps(x2, s1, _mm512_mul_ps(x1, c1)));
+          _mm512_storeu_ps(dst + i + rhalf, _mm512_fmadd_ps(x1, s2, _mm512_mul_ps(x2, c2)));
         }
+        if (2 * rhalf < Dh) memcpy(dst + 2 * rhalf, tmp + 2 * rhalf, (size_t)(Dh - 2 * rhalf) * sizeof(float));
       }
       for (int h = 0; h < nKV; ++h) {
-        so4_rmsnorm_row(row + qd + h * Dh, L->k_norm, tmp, Dh, e->eps);
+        so4_rmsnorm_row_opt(row + qd + h * Dh, L->k_norm, tmp, Dh, e->eps);
         float* kd = kc + (size_t)h * kv_head_stride + (size_t)p * Dh;
-        for (int i = 0; i < half; i += 16) {
-          __m512 x1 = _mm512_load_ps(tmp + i), x2 = _mm512_load_ps(tmp + i + half);
+        for (int i = 0; i < rhalf; i += 16) {
+          __m512 x1 = _mm512_load_ps(tmp + i), x2 = _mm512_load_ps(tmp + i + rhalf);
           __m512 c1 = _mm512_loadu_ps(cp + i), s1 = _mm512_loadu_ps(sp + i);
-          __m512 c2 = _mm512_loadu_ps(cp + i + half), s2 = _mm512_loadu_ps(sp + i + half);
-          _mm512_storeu_ps(kd + i,        _mm512_fnmadd_ps(x2, s1, _mm512_mul_ps(x1, c1)));
-          _mm512_storeu_ps(kd + i + half, _mm512_fmadd_ps(x1, s2, _mm512_mul_ps(x2, c2)));
+          __m512 c2 = _mm512_loadu_ps(cp + i + rhalf), s2 = _mm512_loadu_ps(sp + i + rhalf);
+          _mm512_storeu_ps(kd + i,         _mm512_fnmadd_ps(x2, s1, _mm512_mul_ps(x1, c1)));
+          _mm512_storeu_ps(kd + i + rhalf, _mm512_fmadd_ps(x1, s2, _mm512_mul_ps(x2, c2)));
         }
+        if (2 * rhalf < Dh) memcpy(kd + 2 * rhalf, tmp + 2 * rhalf, (size_t)(Dh - 2 * rhalf) * sizeof(float));
         memcpy(vc + (size_t)h * kv_head_stride + (size_t)p * Dh, row + qd + kvd + h * Dh, (size_t)Dh * sizeof(float));
       }
     }
@@ -4736,7 +4782,7 @@ static void so4_engine_step_m8_impl(so4_engine_t* e, const float* emb_in, int M,
       const float* w3 = w1 + I;
       float* dst = e->buf_I + (size_t)m * I;
       for (int i = 0; i < I; i += 16)
-        _mm512_storeu_ps(dst + i, _mm512_mul_ps(so4_fast_silu_avx512(_mm512_loadu_ps(w1 + i)), _mm512_loadu_ps(w3 + i)));
+        _mm512_storeu_ps(dst + i, _mm512_mul_ps(so4_mlp_act_avx512(_mm512_loadu_ps(w1 + i), e->mlp_act), _mm512_loadu_ps(w3 + i)));
     }
     e->t_norm_act += so4_now_s() - tn0;
 
@@ -5544,7 +5590,7 @@ static void so4_run_gqa_batch(so4_engine_t* e, int l, const int* slot_ids,
     __m512 s4=_mm512_loadu_ps(sp+64), s5=_mm512_loadu_ps(sp+80), s6=_mm512_loadu_ps(sp+96), s7=_mm512_loadu_ps(sp+112);
 
     for (int h = 0; h < nH; ++h) {
-      so4_rmsnorm_row(row + h * 128, L->q_norm, tmp, 128, e->eps);
+      so4_rmsnorm_row_opt(row + h * 128, L->q_norm, tmp, 128, e->eps);
       __m512 x0=_mm512_load_ps(tmp+ 0), x1=_mm512_load_ps(tmp+16), x2=_mm512_load_ps(tmp+32), x3=_mm512_load_ps(tmp+48);
       __m512 x4=_mm512_load_ps(tmp+64), x5=_mm512_load_ps(tmp+80), x6=_mm512_load_ps(tmp+96), x7=_mm512_load_ps(tmp+112);
       __m512 r0=_mm512_fnmadd_ps(x4,s0,_mm512_mul_ps(x0,c0)), r1=_mm512_fnmadd_ps(x5,s1,_mm512_mul_ps(x1,c1));
@@ -5568,7 +5614,7 @@ static void so4_run_gqa_batch(so4_engine_t* e, int l, const int* slot_ids,
       }
     }
     for (int h = 0; h < nKV; ++h) {
-      so4_rmsnorm_row(row + qd + h * 128, L->k_norm, tmp, 128, e->eps);
+      so4_rmsnorm_row_opt(row + qd + h * 128, L->k_norm, tmp, 128, e->eps);
       __m512 x0=_mm512_load_ps(tmp+ 0), x1=_mm512_load_ps(tmp+16), x2=_mm512_load_ps(tmp+32), x3=_mm512_load_ps(tmp+48);
       __m512 x4=_mm512_load_ps(tmp+64), x5=_mm512_load_ps(tmp+80), x6=_mm512_load_ps(tmp+96), x7=_mm512_load_ps(tmp+112);
       __m512 r0=_mm512_fnmadd_ps(x4,s0,_mm512_mul_ps(x0,c0)), r1=_mm512_fnmadd_ps(x5,s1,_mm512_mul_ps(x1,c1));
@@ -5767,7 +5813,7 @@ void so4_engine_step_batch(void* handle, const int* slot_ids, const float* emb_i
       const float* w3 = w1 + I;
       float* dst = e->buf_I + (size_t)m * I;
       for (int i = 0; i < I; i += 16)
-        _mm512_storeu_ps(dst + i, _mm512_mul_ps(so4_fast_silu_avx512(_mm512_loadu_ps(w1 + i)), _mm512_loadu_ps(w3 + i)));
+        _mm512_storeu_ps(dst + i, _mm512_mul_ps(so4_mlp_act_avx512(_mm512_loadu_ps(w1 + i), e->mlp_act), _mm512_loadu_ps(w3 + i)));
     }
     e->t_norm_act += so4_now_s() - tn0;
 
@@ -5821,7 +5867,7 @@ static void so4_d1_pack_full_qkv(so4_engine_t* e, int l, const float* qkv, const
     __m512 s4=_mm512_loadu_ps(sp+64), s5=_mm512_loadu_ps(sp+80), s6=_mm512_loadu_ps(sp+96), s7=_mm512_loadu_ps(sp+112);
 
     for (int h = 0; h < nH; ++h) {
-      so4_rmsnorm_row(row + h * 128, L->q_norm, tmp, 128, e->eps);
+      so4_rmsnorm_row_opt(row + h * 128, L->q_norm, tmp, 128, e->eps);
       __m512 x0=_mm512_load_ps(tmp+ 0), x1=_mm512_load_ps(tmp+16), x2=_mm512_load_ps(tmp+32), x3=_mm512_load_ps(tmp+48);
       __m512 x4=_mm512_load_ps(tmp+64), x5=_mm512_load_ps(tmp+80), x6=_mm512_load_ps(tmp+96), x7=_mm512_load_ps(tmp+112);
       __m512 r0=_mm512_fnmadd_ps(x4,s0,_mm512_mul_ps(x0,c0)), r1=_mm512_fnmadd_ps(x5,s1,_mm512_mul_ps(x1,c1));
@@ -5836,7 +5882,7 @@ static void so4_d1_pack_full_qkv(so4_engine_t* e, int l, const float* qkv, const
     }
     int blk = p >> 4, j = p & 15, kpair = j >> 1, khalf = j & 1;
     for (int h = 0; h < nKV; ++h) {
-      so4_rmsnorm_row(row + qd + h * 128, L->k_norm, tmp, 128, e->eps);
+      so4_rmsnorm_row_opt(row + qd + h * 128, L->k_norm, tmp, 128, e->eps);
       __m512 x0=_mm512_load_ps(tmp+ 0), x1=_mm512_load_ps(tmp+16), x2=_mm512_load_ps(tmp+32), x3=_mm512_load_ps(tmp+48);
       __m512 x4=_mm512_load_ps(tmp+64), x5=_mm512_load_ps(tmp+80), x6=_mm512_load_ps(tmp+96), x7=_mm512_load_ps(tmp+112);
       __m512 r0=_mm512_fnmadd_ps(x4,s0,_mm512_mul_ps(x0,c0)), r1=_mm512_fnmadd_ps(x5,s1,_mm512_mul_ps(x1,c1));

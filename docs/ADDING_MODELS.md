@@ -81,19 +81,25 @@ PYEOF
 For any `(N, K)` shape marked `False`, generate and compile the AIE2P kernel using `hrx-loom`'s `loom-compile` and the bundled generators in `kernels/generators/`:
 
 ```bash
-# Example: compile decode + prefill kernels for a new shape (e.g. N=4096, K=2048)
+# Example: compile decode + prefill kernels for a new shape (e.g. N=4096, K=2048).
+# Generators take positional arguments: <N> <K> [<srs_shift>] <out_prefix>.
 # 1. Decode kernel (M=1..8, 32 tiles) -> kernels/so4/so4_dec32_<N>x<K>.xdna
-python3 kernels/generators/gen_so4_decode_32t.py --N 4096 --K 2048 --out kernels/so4
+python3 kernels/generators/gen_so4_decode_32t.py 4096 2048 kernels/so4/so4_dec32_4096x2048
 
-# 2. SO4 Prefill kernel (M=512, fallback M=256) -> kernels/so4/so4_pf512_<N>x<K>.xdna
-python3 kernels/generators/gen_so4_prefill_m512_v2.py --N 4096 --K 2048 --out kernels/so4
-python3 kernels/generators/gen_so4_prefill_m256.py    --N 4096 --K 2048 --out kernels/so4
+# 2. SO4 prefill kernel (M=256; used as the automatic fallback when pf512 is absent)
+#    -> kernels/so4/so4_pf256_<N>x<K>.xdna
+python3 kernels/generators/gen_so4_prefill_m256.py 4096 2048 5 kernels/so4/so4_pf256_4096x2048
 
-# 3. Turbo I8 Prefill kernel (K=128 tiled, for N <= 15360) -> kernels/i8/i8_pf512_128_<N>x<K>.xdna
-python3 kernels/generators/gen_i8_prefill_128.py --N 4096 --K 2048 --out kernels/i8
+# 3. Turbo I8 prefill kernel (only for the i8 fast path; SO4 is enough for a first bring-up)
+#    -> kernels/i8/i8_pf512_128_<N>x<K>.xdna
+python3 kernels/generators/gen_i8_prefill_128.py <N> <K> <sh_acc> <sh_out> <out_prefix>
 ```
 
-> **Tip:** Check `--help` on each generator script in `kernels/generators/` for exact CLI flags and batch compile modes. Compiling a full model's unique `(N, K)` shapes typically takes ~60–120 seconds total on CPU and produces ~2–5 MB of reusable `.xdna` ELFs.
+> **Tip:** `pf256` is a correct (slower) fallback and is selected automatically when no `pf512`
+> kernel is present. The M=512 v2 generator imports `gen_so4_prefill_m512.py`, which is not
+> shipped in this tree, so `pf256` is the supported path unless you add that module.
+> Compiling a full model's unique `(N, K)` shapes typically takes ~60–120 seconds total on CPU
+> and produces ~2–5 MB of reusable `.xdna` ELFs.
 
 ---
 
@@ -119,11 +125,53 @@ If your model differs from LFM3's operator set, here are the exact places in the
 | Feature | Where to Edit | Notes |
 |---|---|---|
 | **Pure-Transformer (no ShortConv layers)** | Already handled! | `so4_runner.py` defaults `layer_types` to `["full_attention"] * n_layers`; `lfm3_so4_engine.c` skips conv buffers cleanly when all layers are attention. |
-| **No QK-Norm (Llama-3 / Mistral / SmolLM2)** | `src/so4_runner.py` + `src/lfm3_so4_engine.c` | Pass a vector of `1.0`s for `q_norm` / `k_norm` or add a `has_qk_norm` flag around the per-head RMSNorm loop in `lfm3_so4_engine.c`. |
+| **No QK-Norm (Llama-3 / Mistral / SmolLM2 / Spark)** | Already handled! | Pass `NULL` for `q_norm` / `k_norm`; `so4_rmsnorm_row_opt` skips the per-head RMSNorm when the weight pointer is `NULL`. |
 | **Attention QKV Bias (Qwen2.5)** | `htr/xdna_so4.py` + `src/lfm3_so4_engine.c` | Save `L{i}.qkv_bias` into `params_so4.npz` and add it right after the `qkv` GEMM before RoPE. |
-| **GeGLU Activation (Gemma-3)** | `src/lfm3_so4_engine.c` | Swap `silu(gate) * up` for `gelu_tanh(gate) * up` in the CPU FFN epilogue (AVX-512 loop, ~10 lines). |
+| **GeGLU Activation (Gemma-3 / Spark)** | Already handled! | Set `hidden_act: "gelu"` in `config.json`; the quantizer writes `mlp_act` into `manifest_so4.json`; the engine dispatches exact-erf AVX-512 GELU (`so4_mlp_act_avx512`) in all three FFN epilogues. |
+| **Slice / Partial RoPE (Spark)** | Already handled! | Set the model's `rope_parameters`; the quantizer auto-detects `Spark*` and writes `rope_style: "slice"` plus per-layer `rope_rot`. `so4_engine_set_model_cfg` forwards both to the FP32 GQA fallback. |
+| **`head_dim == 256` (Spark)** | Already handled (FP32 fallback) | The BF16/INT8 paged-attention fast paths require `head_dim == 128`; other head dims use `so4_run_gqa_ex`, which is correct but slower. GEMM kernels are independent of head dim. |
 | **Chat Template / Stop Tokens / Tool Parser** | `src/chat_protocol.py` | Add a formatter branch for `<|begin_of_text|>` (Llama-3) or `<|im_start|>` (Qwen3 uses ChatML, very close to LFM3!). |
 | **New Vision / Audio Encoders** | `src/omni_runtime.py` | Runs 100% on CPU BF16 via PyTorch, completely decoupled from the NPU C engine. Any encoder returning `[N_tokens, H]` float32 embeddings plugs straight into `so4_engine_prefill_slot(..., embed_override)`. |
+
+---
+
+## Example: Spark-X2.6 (1.7B / 4B)
+
+Spark-X2.6 is a Llama-style GQA transformer with three Tier-3 features, all handled by the
+existing flags above:
+
+- **GeGLU** (`hidden_act="gelu"`, exact erf) instead of SwiGLU.
+- **Slice partial RoPE**: three `sliding_attention` layers with full-width rotary (`theta=1e4`)
+  followed by one `full_attention` layer whose rotary covers `0.25 * head_dim` (`theta=5e6`),
+  repeating.
+- **Per-head sigmoid output gate** (`g_proj`), fused `q_k_v_proj`, tied embeddings,
+  `head_dim=256`, no QK-norm.
+
+The quantizer recognizes `Spark2_5ForCausalLM` and writes `mlp_act="gelu"`,
+`rope_style="slice"`, and per-layer `rope_rot` into `manifest_so4.json`; the engine applies
+them through `so4_engine_set_model_cfg`. No further code changes are needed.
+
+**Spark-X2.6-1.7B** (`D=2048`, `I=6656`, 28 layers, 8/2 heads, `Dh=256`, `V=131072`):
+`qkv 3072x2048`, `o_proj 2048x2048`, `w13 13312x2048`, `w2 2048x6656`, `lm_head 131072x2048`.
+Bundled in `kernels/so4/`: `so4_dec32_{3072x2048,2048x2048,13312x2048,2048x6656,131072x2048}.xdna`
+and `so4_pf256_{13312x2048,2048x6656}.xdna` (the `3072x2048`/`2048x2048` pf256 kernels already exist).
+
+**Spark-X2.6-4B** (`D=2560`, `I=10240`, 36 layers, 16/4 heads, `Dh=256`, `V=131072`):
+`qkv 6144x2560`, `o_proj 2560x4096`, `w13 20480x2560`, `w2 2560x10240`, `lm_head 131072x2560`.
+Note: `N=2560` gives an **odd** number of 512-row passes; the decode generator currently
+asserts an even pass count, so pad those output rows (or extend the generator) before compiling.
+
+Validate decode-only with the direct runner (no prefill `pf512` needed):
+
+```bash
+python3 src/so4_runner.py \
+  --model /path/to/Spark-X2.6-1.7B-HTR-SO4 \
+  --tokenizer /path/to/Spark-X2.6-1.7B-HTR-SO4 \
+  --kernels kernels/so4
+```
+
+`head_dim=256` uses the FP32 `so4_run_gqa_ex` fallback, so decode is slower than the
+`Dh=128` LFM3 fast path; the `Dh==256` BF16/INT8 paged path is a follow-up.
 
 ---
 
